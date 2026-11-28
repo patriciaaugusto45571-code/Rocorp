@@ -1,0 +1,6 @@
+{
+  "name": "ROCOrp",
+  "description": "Plataforma de jogos 3D low-poly com mundos interativos, avatares customizáveis, Mercado Suíço e modo clássico RO2016.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
