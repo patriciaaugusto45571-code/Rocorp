@@ -5,8 +5,10 @@ import {
   ChatMessage,
   EmoteType,
   GameDefinition,
+  MovieProject,
   RO2016Tool,
   ServerInstance,
+  SimulatorTheme,
   SwissMarketRole,
   TimeOfDay,
   UserAccount,
@@ -15,6 +17,11 @@ import { buildHumanoidAvatar, RiggedAvatar } from '../three/avatarBuilder';
 import { buildSwissMarketWarehouse, SwissMarketSceneData } from '../three/swissMarketBuilder';
 import { buildRO2016World, CollectibleItem, LadderVolume, RO2016SceneData } from '../three/ro2016Builder';
 import { buildLowPolyWorld, LowPolyWorldData } from '../three/worldBuilder';
+import {
+  buildCinemaTheater,
+  CinemaTheaterData,
+  renderMovieFrameToContext,
+} from '../three/cinemaTheaterBuilder';
 import {
   buildIndustryMachineMesh,
   buildMyIndustryEmptyWorld,
@@ -29,11 +36,21 @@ import { IndustryMachineDef } from '../data/myIndustryCatalog';
 import { IndustrySimState, MyIndustryHUD } from './MyIndustryHUD';
 import { createStudTexture } from '../three/textures';
 import { BuiltInMusicTrack, soundEngine } from '../audio/soundEngine';
+import { speakMovieText, stopMovieSpeech } from '../audio/speechVoices';
 import { SERVERS_DIRECTORY } from '../data/games';
+import { INITIAL_CINEMA_MOVIES } from '../data/cinemaMovies';
+import { getLanguageByCode, ROCORP_53_LANGUAGES } from '../data/languagesAndShorts';
+import { moderateChatMessage } from '../utils/chatModeration';
+import { GoogleAdModal } from './GoogleAdModal';
+import { MovieEditorModal } from './MovieEditorModal';
+import { AssistantWidget } from './AssistantWidget';
 import {
+  Clapperboard,
   CloudRain,
   Coins,
+  Film,
   Gamepad2,
+  Globe,
   Hammer,
   Menu,
   MessageSquare,
@@ -46,6 +63,8 @@ import {
   Sun,
   Sunrise,
   Sword,
+  TrendingUp,
+  Tv,
   Upload,
   Users,
   Volume2,
@@ -65,6 +84,8 @@ interface PlayMode3DProps {
   game: GameDefinition;
   account: UserAccount;
   server: ServerInstance;
+  selectedLanguageCode: string;
+  onChangeLanguage: (code: string) => void;
   onSelectServer: (srv: ServerInstance) => void;
   onEarnCoins: (amount: number) => void;
   onUnlockManager: () => boolean;
@@ -167,21 +188,35 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
   game,
   account,
   server,
+  selectedLanguageCode,
+  onChangeLanguage,
   onSelectServer,
   onEarnCoins,
   onUnlockManager,
   onExit,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const activeLanguage = getLanguageByCode(selectedLanguageCode);
+  const activeEvent = game.events?.find((ev) => ev.active);
+  const eventMultiplier = activeEvent ? activeEvent.coinMultiplier : 1;
 
-  // Menu & Drawer states
+  // Menu, Ad & Drawer states
   const [menuOpen, setMenuOpen] = useState(false);
+  const [inGameAdOpen, setInGameAdOpen] = useState(false);
   const [envDrawerOpen, setEnvDrawerOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(() =>
     game.studioProject ? game.studioProject.chatConfig.enabled : true
   );
   const [joystickEnabled, setJoystickEnabled] = useState(false);
+  const [isSprintingToggle, setIsSprintingToggle] = useState(false);
   const [gamepadConnected, setGamepadConnected] = useState(false);
+
+  // Simulator Money Panel (Green / Yellow Roblox-Simulator Style)
+  const [simCash, setSimCash] = useState<number>(120);
+  const [simLevel, setSimLevel] = useState<number>(1);
+  const [simTheme, setSimTheme] = useState<SimulatorTheme>(
+    game.ruleType === 'supermarket' || game.ruleType === 'ro2016' ? 'yellow' : 'green'
+  );
 
   // Environment / Audio states
   const [timeOfDay, setTimeOfDay] = useState<TimeOfDay>(game.defaultTime);
@@ -217,6 +252,83 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
   const [rotationStep, setRotationStep] = useState<number>(0);
   const [industrySim, setIndustrySim] = useState<IndustrySimState>(INITIAL_INDUSTRY_SIM);
 
+  // Faça Seu Filme (Cinema + Movie Editor + 1-Movie-at-a-Time TV) states
+  const [cinemaMovies, setCinemaMovies] = useState<MovieProject[]>(() => {
+    try {
+      const saved = localStorage.getItem('rocorp_cinema_movies_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as MovieProject[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const existingIds = new Set(parsed.map((m) => m.id));
+          const missing = INITIAL_CINEMA_MOVIES.filter((m) => !existingIds.has(m.id));
+          return [...parsed, ...missing];
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return INITIAL_CINEMA_MOVIES;
+  });
+  const [activeTvMovieId, setActiveTvMovieId] = useState<string>(
+    () => INITIAL_CINEMA_MOVIES[0].id
+  );
+  const [movieEditorOpen, setMovieEditorOpen] = useState<boolean>(false);
+  const [tvSelectorOpen, setTvSelectorOpen] = useState<boolean>(false);
+  const [tvSoundEnabled, setTvSoundEnabled] = useState<boolean>(false);
+  const [editingMovie, setEditingMovie] = useState<MovieProject | null>(null);
+
+  const createBlankMovie = useCallback(
+    (): MovieProject => ({
+      id: `mov-${Date.now()}`,
+      title: `Filme de ${account.username}`,
+      description: 'Produção original criada no cinema do Faça Seu Filme.',
+      tags: ['cinema', 'rocorp', 'original'],
+      creator: account.username,
+      collaborators: [],
+      visibility: 'publico',
+      durationSec: 12,
+      backgroundHex: '#2B2D31',
+      backgroundSecondaryHex: '#7F1D1D',
+      texturePattern: 'cinema',
+      updatedAt: 'Agora',
+      clips: [
+        {
+          id: `clip-t-${Date.now()}`,
+          track: 'video',
+          kind: 'text',
+          label: 'Título Principal',
+          text: 'Meu Novo Filme!',
+          x: 50,
+          y: 44,
+          scale: 1.15,
+          rotation: 0,
+          opacity: 1,
+          colorHex: '#FFFFFF',
+          animation: 'pulsar',
+          startTime: 0,
+          endTime: 6,
+        },
+        {
+          id: `clip-s-${Date.now() + 1}`,
+          track: 'adesivo',
+          kind: 'sticker',
+          label: 'Claquete',
+          stickerId: 'claquete',
+          x: 24,
+          y: 26,
+          scale: 1,
+          rotation: -8,
+          opacity: 1,
+          colorHex: '#F87171',
+          animation: 'flutuar',
+          startTime: 0.5,
+          endTime: 8,
+        },
+      ],
+    }),
+    [account.username]
+  );
+
   // Chat states
   const studioNpcList = game.studioProject?.chatConfig.npcNames.length
     ? game.studioProject.chatConfig.npcNames
@@ -226,24 +338,19 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
     {
       id: 'sys-1',
       author: game.studioProject?.chatConfig.channelName || 'ROCOrp',
-      text: `Você entrou em ${game.title} (${server.name}).`,
+      text: `Você entrou em ${game.title} · Servidor ${server.name} (${server.country} · ${activeLanguage.nativeName}).`,
       timestamp: 'Agora',
       isSystem: true,
     },
     {
       id: 'npc-1',
-      author: studioNpcList[0],
+      author: `${studioNpcList[0]} [Bot]`,
       text:
         game.studioProject?.chatConfig.welcomeMessage
           ? game.studioProject.chatConfig.welcomeMessage
-          : game.ruleType === 'supermarket'
-          ? 'Bem-vindo ao Mercado Suíço! Os clientes estão chegando nos caixas.'
-          : game.ruleType === 'ro2016'
-          ? 'Que nostalgia jogar RO2016! Pegue a espada ou o bloco construtor na barra.'
-          : game.ruleType === 'myindustry'
-          ? 'Bem-vindo ao MyIndustry! O terreno começa vazio: siga o tutorial e conecte água, energia e tubos!'
-          : 'Bem-vindo ao mapa! Vamos completar os objetivos juntos.',
+          : `${activeLanguage.greeting} (${activeLanguage.vocab[0]})`,
       timestamp: 'Agora',
+      isBot: true,
     },
   ]);
 
@@ -258,9 +365,21 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
   const timeOfDayRef = useRef<TimeOfDay>(timeOfDay);
   const rainEnabledRef = useRef<boolean>(rainEnabled);
   const windStrengthRef = useRef<number>(windStrength);
-  const menuOpenRef = useRef<boolean>(menuOpen);
+  const menuOpenRef = useRef<boolean>(menuOpen || inGameAdOpen || movieEditorOpen || tvSelectorOpen);
+  const sprintToggleRef = useRef<boolean>(isSprintingToggle);
   const scoreCountRef = useRef<number>(scoreCount);
   const roCoinsRef = useRef<number>(account.roCoins);
+  const playerActivityRef = useRef<string>('explorando o mapa 3D');
+  const selectedLangRef = useRef<string>(selectedLanguageCode);
+  const botChatCallbackRef = useRef<((botA: string, botB: string) => void) | null>(null);
+  const cinemaMoviesRef = useRef<MovieProject[]>(cinemaMovies);
+  const activeTvMovieIdRef = useRef<string>(activeTvMovieId);
+  const cinemaImgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const tvSoundEnabledRef = useRef<boolean>(tvSoundEnabled);
+
+  useEffect(() => {
+    selectedLangRef.current = selectedLanguageCode;
+  }, [selectedLanguageCode]);
 
   useEffect(() => {
     scoreCountRef.current = scoreCount;
@@ -299,8 +418,32 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
   }, [marketRole]);
 
   useEffect(() => {
-    menuOpenRef.current = menuOpen;
-  }, [menuOpen]);
+    menuOpenRef.current = menuOpen || inGameAdOpen || movieEditorOpen || tvSelectorOpen;
+  }, [menuOpen, inGameAdOpen, movieEditorOpen, tvSelectorOpen]);
+
+  useEffect(() => {
+    cinemaMoviesRef.current = cinemaMovies;
+    try {
+      localStorage.setItem('rocorp_cinema_movies_v1', JSON.stringify(cinemaMovies));
+    } catch {
+      // ignore
+    }
+  }, [cinemaMovies]);
+
+  useEffect(() => {
+    activeTvMovieIdRef.current = activeTvMovieId;
+  }, [activeTvMovieId]);
+
+  useEffect(() => {
+    tvSoundEnabledRef.current = tvSoundEnabled;
+    if (!tvSoundEnabled) {
+      stopMovieSpeech();
+    }
+  }, [tvSoundEnabled]);
+
+  useEffect(() => {
+    sprintToggleRef.current = isSprintingToggle;
+  }, [isSprintingToggle]);
 
   useEffect(() => {
     selectedMachineRef.current = selectedMachine;
@@ -337,10 +480,91 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
     soundEngine.setRain(rainEnabled);
     soundEngine.startMusic(musicTrack);
     return () => {
+      stopMovieSpeech();
       soundEngine.setRain(false);
       soundEngine.startMusic('none');
     };
   }, []);
+
+  // Simulator Money Income + Autonomous Context-Aware Bots Chat Loop
+  useEffect(() => {
+    const simTimer = window.setInterval(() => {
+      if (menuOpenRef.current) return;
+      const baseRate =
+        game.ruleType === 'myindustry'
+          ? Math.max(4, placedMachinesRef.current.size * 5)
+          : game.ruleType === 'supermarket'
+          ? marketRoleRef.current === 'Gerente'
+            ? 24
+            : 10
+          : 6 + scoreCountRef.current * 3;
+      const gained = Math.round(baseRate * eventMultiplier);
+      setSimCash((prev) => prev + gained);
+    }, 2000);
+
+    const botTimer = window.setInterval(() => {
+      if (menuOpenRef.current) return;
+      if (game.studioProject && !game.studioProject.chatConfig.allowAiReplies) return;
+      const lang = getLanguageByCode(selectedLangRef.current);
+      const botNames = game.studioProject?.chatConfig.npcNames.length
+        ? game.studioProject.chatConfig.npcNames
+        : ROOM_PLAYER_NAMES;
+      const botName = botNames[Math.floor(Math.random() * botNames.length)];
+      const vocabLine = lang.vocab[Math.floor(Math.random() * lang.vocab.length)];
+      const activity = playerActivityRef.current;
+
+      const contextComment =
+        selectedLangRef.current === 'pt-BR'
+          ? `${vocabLine} Vi que ${account.username} está ${activity}!`
+          : `${vocabLine} (${account.username}: ${activity})`;
+
+      setChatMessages((prev) => [
+        ...prev.slice(-24),
+        {
+          id: `bot-auto-${Date.now()}`,
+          author: `${botName} [Bot]`,
+          text: contextComment,
+          timestamp: 'Agora',
+          isBot: true,
+        },
+      ]);
+    }, 18000);
+
+    let lastBotPairChatMs = 0;
+    botChatCallbackRef.current = (botA: string, botB: string) => {
+      if (menuOpenRef.current) return;
+      if (game.studioProject && !game.studioProject.chatConfig.allowAiReplies) return;
+      const now = Date.now();
+      if (now - lastBotPairChatMs < 14000) return;
+      lastBotPairChatMs = now;
+      const lang = getLanguageByCode(selectedLangRef.current);
+      const lineA = lang.vocab[Math.floor(Math.random() * lang.vocab.length)];
+      const lineB = lang.vocab[Math.floor(Math.random() * lang.vocab.length)];
+      setChatMessages((prev) => [
+        ...prev.slice(-22),
+        {
+          id: `bot-pair-a-${now}`,
+          author: `${botA} [Bot]`,
+          text: `${botB}, ${lineA}`,
+          timestamp: 'Agora',
+          isBot: true,
+        },
+        {
+          id: `bot-pair-b-${now + 1}`,
+          author: `${botB} [Bot]`,
+          text: `${botA}, ${lineB}`,
+          timestamp: 'Agora',
+          isBot: true,
+        },
+      ]);
+    };
+
+    return () => {
+      botChatCallbackRef.current = null;
+      window.clearInterval(simTimer);
+      window.clearInterval(botTimer);
+    };
+  }, [account.username, eventMultiplier, game.ruleType, game.studioProject]);
 
   // Swiss Market Periodic Salary Timer
   useEffect(() => {
@@ -356,13 +580,13 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         Gerente: 24,
       };
       const hasDouble = account.ownedPasses.includes('pass_turbo_salary');
-      const earned = rolePay[marketRoleRef.current] * (hasDouble ? 2 : 1);
+      const earned = Math.round(rolePay[marketRoleRef.current] * (hasDouble ? 2 : 1) * eventMultiplier);
       setSessionSalary((s) => s + earned);
       onEarnCoins(earned);
       soundEngine.playCash();
     }, 12000);
     return () => window.clearInterval(interval);
-  }, [game.ruleType, account.ownedPasses, onEarnCoins]);
+  }, [game.ruleType, account.ownedPasses, eventMultiplier, onEarnCoins]);
 
   // MyIndustry 1-Second Resource, Pollution & Noise Simulation Tick
   useEffect(() => {
@@ -700,6 +924,13 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         sunLight.color.set('#FFFBEB');
         const interiorPoint = scene.getObjectByName('marketInteriorLight') as THREE.PointLight | undefined;
         if (interiorPoint) interiorPoint.intensity = t === 'night' ? 1.8 : 1.1;
+      } else if (game.biome === 'cinema_theater') {
+        hemiLight.color.set('#E4E4E7');
+        hemiLight.groundColor.set('#27272A');
+        hemiLight.intensity = 0.72;
+        sunLight.color.set('#FCA5A5');
+        sunLight.intensity = 0.85;
+        scene.fog = new THREE.FogExp2('#18181B', 0.004);
       } else {
         if (t === 'day') {
           hemiLight.color.set('#93C5FD');
@@ -755,8 +986,9 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       );
     };
 
-    // Build Specific World (Swiss Market, RO2016, MyIndustry, Rocorp Studio Published Map, or Low-Poly Worlds)
+    // Build Specific World (Swiss Market, Cinema Theater, RO2016, MyIndustry, Rocorp Studio Published Map, or Low-Poly Worlds)
     let marketData: SwissMarketSceneData | null = null;
+    let cinemaData: CinemaTheaterData | null = null;
     let ro2016Data: RO2016SceneData | null = null;
     let worldData: LowPolyWorldData | null = null;
     let myIndustryData: MyIndustryTerrainData | null = null;
@@ -773,6 +1005,12 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       interiorLight.name = 'marketInteriorLight';
       interiorLight.position.set(0, 11, 0);
       scene.add(interiorLight);
+    } else if (game.biome === 'cinema_theater') {
+      cinemaData = buildCinemaTheater(maxAniso);
+      scene.add(cinemaData.group);
+      const cinemaWarmLight = new THREE.PointLight('#FCA5A5', 1.35, 78, 0.65);
+      cinemaWarmLight.position.set(0, 11.5, 8);
+      scene.add(cinemaWarmLight);
     } else if (game.biome === 'ro2016_classic') {
       ro2016Data = buildRO2016World(seed, maxAniso);
       scene.add(ro2016Data.group);
@@ -823,6 +1061,121 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       collectibles = worldData.collectibles;
     }
 
+    // Unified Dynamic AI Bots (walk, run, jump, swim, greet & interact with each other)
+    interface DynamicBotActor {
+      name: string;
+      avatar: RiggedAvatar;
+      pos: THREE.Vector3;
+      velY: number;
+      yaw: number;
+      homeX: number;
+      homeZ: number;
+      targetX: number;
+      targetZ: number;
+      roamRadius: number;
+      baseSpeed: number;
+      isSprinting: boolean;
+      waitTimer: number;
+      sprintTimer: number;
+      jumpTimer: number;
+      interactTimer: number;
+      interactCooldown: number;
+      emote: EmoteType;
+      isGrounded: boolean;
+    }
+
+    const dynamicBots: DynamicBotActor[] = [];
+    const activeBotNames = game.studioProject?.chatConfig.npcNames.length
+      ? game.studioProject.chatConfig.npcNames
+      : ROOM_PLAYER_NAMES;
+
+    const getBotGroundY = (x: number, z: number): number => {
+      if (worldData) return worldData.getHeightAt(x, z);
+      if (myIndustryData) return Math.max(0, myIndustryData.getHeightAt(x, z));
+      if (studioTerrainData) return studioTerrainData.getHeightAt(x, z);
+      return 0;
+    };
+
+    const registerDynamicBot = (
+      avatar: RiggedAvatar,
+      idx: number,
+      cx: number,
+      cz: number,
+      roamRadius: number
+    ) => {
+      const angle = idx * 1.9;
+      const sx = cx + Math.cos(angle) * Math.min(4, roamRadius * 0.45);
+      const sz = cz + Math.sin(angle) * Math.min(4, roamRadius * 0.45);
+      const sy = Math.max(
+        worldData ? worldData.waterLevel : studioTerrainData ? studioTerrainData.waterLevel : 0,
+        getBotGroundY(sx, sz)
+      );
+      avatar.root.position.set(sx, sy, sz);
+      dynamicBots.push({
+        name: activeBotNames[idx % activeBotNames.length],
+        avatar,
+        pos: new THREE.Vector3(sx, sy, sz),
+        velY: 0,
+        yaw: angle,
+        homeX: cx,
+        homeZ: cz,
+        targetX: cx + Math.cos(angle + 1.1) * roamRadius,
+        targetZ: cz + Math.sin(angle + 1.1) * roamRadius,
+        roamRadius,
+        baseSpeed: 3.1 + (idx % 3) * 0.35,
+        isSprinting: idx % 2 === 0,
+        waitTimer: 0.4 + idx * 0.3,
+        sprintTimer: 3 + idx * 1.2,
+        jumpTimer: 2.2 + idx * 0.9,
+        interactTimer: 0,
+        interactCooldown: 3 + idx,
+        emote: 'idle',
+        isGrounded: true,
+      });
+    };
+
+    if (ro2016Data) {
+      ro2016Data.npcs.forEach((npc, idx) => {
+        registerDynamicBot(npc.avatar, idx, npc.center.x, npc.center.z, Math.max(12, npc.radius * 1.4));
+      });
+    }
+
+    if (cinemaData) {
+      cinemaData.roamingBots.forEach((rb, idx) => {
+        registerDynamicBot(rb.avatar, idx, rb.center.x, rb.center.z, rb.radius);
+      });
+    }
+
+    if (worldData) {
+      worldData.npcs.forEach((npc, idx) => {
+        registerDynamicBot(npc.avatar, idx, npc.center.x, npc.center.z, Math.max(16, npc.radius * 1.55));
+      });
+    }
+
+    if (studioTerrainData && studioNpcRigs.length > 0) {
+      studioNpcRigs.forEach((rig, idx) => {
+        registerDynamicBot(rig, idx, rig.root.position.x, rig.root.position.z, 12);
+      });
+    }
+
+    if (myIndustryData || (studioTerrainData && studioNpcRigs.length === 0)) {
+      const botColors = ['#2563EB', '#DC2626', '#10B981'];
+      for (let b = 0; b < 3; b++) {
+        const botRig = buildHumanoidAvatar(
+          {
+            ...account.avatar,
+            gender: b % 2 === 0 ? 'Masculino' : 'Feminino',
+            pantsColor: botColors[b],
+            hat: b === 0 ? 'bone_rocorp' : b === 1 ? 'gorro_suico' : 'capacete_nordico',
+            outfit: b === 0 ? 'rocorp_azul' : b === 1 ? 'jaqueta_alpina' : 'viking_couro',
+          },
+          false
+        );
+        scene.add(botRig.root);
+        registerDynamicBot(botRig, b, (b - 1) * 9, 8 + b * 4, 14);
+      }
+    }
+
     // Placement Ghost Indicator for MyIndustry
     const placementGhost = new THREE.Group();
     if (myIndustryData) {
@@ -855,7 +1208,16 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
     playerFlashlight.position.set(0, 2.2, 0.8);
     playerRig.root.add(playerFlashlight);
 
-    const startZ = game.biome === 'swiss_market' ? 21 : game.biome === 'ro2016_classic' ? 10 : game.biome === 'studio_custom' ? 12 : 6;
+    const startZ =
+      game.biome === 'swiss_market'
+        ? 21
+        : game.biome === 'cinema_theater'
+        ? 19
+        : game.biome === 'ro2016_classic'
+        ? 10
+        : game.biome === 'studio_custom'
+        ? 12
+        : 6;
     const startY = worldData
       ? Math.max(worldData.waterLevel + 0.5, worldData.getHeightAt(0, startZ))
       : myIndustryData
@@ -902,6 +1264,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
     const pointerNdc = new THREE.Vector2();
     const colliders =
       marketData?.colliders ??
+      cinemaData?.colliders ??
       ro2016Data?.colliders ??
       worldData?.colliders ??
       (studioTerrainData ? studioColliders : []);
@@ -1097,6 +1460,9 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       if (marketData) {
         rx = THREE.MathUtils.clamp(rx, marketData.bounds.minX, marketData.bounds.maxX);
         rz = THREE.MathUtils.clamp(rz, marketData.bounds.minZ, marketData.bounds.maxZ);
+      } else if (cinemaData) {
+        rx = THREE.MathUtils.clamp(rx, cinemaData.bounds.minX, cinemaData.bounds.maxX);
+        rz = THREE.MathUtils.clamp(rz, cinemaData.bounds.minZ, cinemaData.bounds.maxZ);
       } else {
         rx = THREE.MathUtils.clamp(rx, -68, 68);
         rz = THREE.MathUtils.clamp(rz, -68, 68);
@@ -1137,6 +1503,11 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
 
       return [rx, rz];
     };
+
+    let lastScreenDrawMs = 0;
+    let lastTvClipCheckTime = -1;
+    let prevTvMovieId = '';
+    const triggeredTvClips = new Set<string>();
 
     const clock = new THREE.Clock();
     let frameId = 0;
@@ -1207,7 +1578,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       }
 
       let moveSpeed = 7.4;
-      if (keys['ShiftLeft'] || keys['ShiftRight']) moveSpeed *= 1.4;
+      if (keys['ShiftLeft'] || keys['ShiftRight'] || sprintToggleRef.current) moveSpeed *= 1.48;
       if (account.ownedPasses.includes('pass_speed')) moveSpeed *= 1.35;
       if (game.ruleType === 'ro2016' && roToolRef.current === 'coil') moveSpeed *= 1.45;
 
@@ -1331,9 +1702,24 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       });
       swingFrame = false;
 
-      // Update Swiss Market NPCs & Station Proximity
-      if (marketData) {
-        marketData.npcs.forEach((npc) => {
+      // Update Swiss Market NPCs (walk, sprint bursts, hops & greetings) & Station Proximity
+      if (marketData && !menuOpenRef.current) {
+        marketData.npcs.forEach((npc, idx) => {
+          const distToPlayer = npc.avatar.root.position.distanceTo(playerPos);
+          if (distToPlayer < 3.0) {
+            npc.avatar.root.rotation.y = Math.atan2(
+              playerPos.x - npc.avatar.root.position.x,
+              playerPos.z - npc.avatar.root.position.z
+            );
+            npc.avatar.animate(elapsed, dt, {
+              speed: 0,
+              isGrounded: true,
+              isSwimming: false,
+              isClimbing: false,
+              emote: 'saudacao',
+            });
+            return;
+          }
           if (npc.waitTimer > 0) {
             npc.waitTimer -= dt;
             npc.avatar.animate(elapsed, dt, {
@@ -1349,16 +1735,20 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           const dx = target.x - npc.avatar.root.position.x;
           const dz = target.z - npc.avatar.root.position.z;
           const dTo = Math.hypot(dx, dz);
-          if (dTo < 0.4) {
+          if (dTo < 0.45) {
             npc.currentWp = (npc.currentWp + 1) % npc.waypoints.length;
-            npc.waitTimer = npc.isCustomer ? 1.5 : 2.5;
+            npc.waitTimer = npc.isCustomer ? 1.3 : 2.1;
           } else {
-            npc.avatar.root.position.x += (dx / dTo) * npc.speed * dt;
-            npc.avatar.root.position.z += (dz / dTo) * npc.speed * dt;
+            const sprintBoost = Math.sin(elapsed * 0.45 + idx * 1.7) > 0.35 ? 1.55 : 1.0;
+            const spd = npc.speed * sprintBoost;
+            npc.avatar.root.position.x += (dx / dTo) * spd * dt;
+            npc.avatar.root.position.z += (dz / dTo) * spd * dt;
+            const hop = Math.max(0, Math.sin(elapsed * 3.1 + idx * 2.1) - 0.88) * 3.8;
+            npc.avatar.root.position.y = hop;
             npc.avatar.root.rotation.y = Math.atan2(dx, dz);
             npc.avatar.animate(elapsed, dt, {
-              speed: npc.speed,
-              isGrounded: true,
+              speed: spd,
+              isGrounded: hop < 0.05,
               isSwimming: false,
               isClimbing: false,
               emote: 'idle',
@@ -1390,26 +1780,107 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         setNearbyPrompt(foundPrompt);
       }
 
-      // RO2016 Tool Action & Smoke & NPCs
+      // Faça Seu Filme: Cinema Theater Screen, Seated Audience Bots & Interactive Stations
+      if (cinemaData) {
+        cinemaData.seatedBots.forEach((sb, idx) => {
+          const cheer = Math.sin(elapsed * 0.8 + idx * 2.1) > 0.72;
+          sb.avatar.animate(elapsed, dt, {
+            speed: 0,
+            isGrounded: true,
+            isSwimming: false,
+            isClimbing: false,
+            emote: cheer ? 'vitoria' : 'idle',
+          });
+        });
+
+        const beamMat = cinemaData.projectorBeam.material as THREE.MeshBasicMaterial;
+        beamMat.opacity = 0.08 + Math.sin(elapsed * 3.1) * 0.02;
+
+        const list = cinemaMoviesRef.current;
+        const activeMovie =
+          list.find((m) => m.id === activeTvMovieIdRef.current) || list[0] || INITIAL_CINEMA_MOVIES[0];
+
+        if (activeMovie) {
+          const dur = Math.max(4, activeMovie.durationSec || 12);
+          const movieTime = elapsed % dur;
+
+          if (prevTvMovieId !== activeMovie.id || movieTime < lastTvClipCheckTime) {
+            triggeredTvClips.clear();
+            prevTvMovieId = activeMovie.id;
+          }
+          lastTvClipCheckTime = movieTime;
+
+          // Preload any media URLs used by the movie
+          if (activeMovie.backgroundMediaUrl && !cinemaImgCacheRef.current.has(activeMovie.backgroundMediaUrl)) {
+            const bgImg = new Image();
+            bgImg.crossOrigin = 'anonymous';
+            bgImg.src = activeMovie.backgroundMediaUrl;
+            cinemaImgCacheRef.current.set(activeMovie.backgroundMediaUrl, bgImg);
+          }
+          activeMovie.clips.forEach((clip) => {
+            if (clip.mediaUrl && clip.kind === 'media_image' && !cinemaImgCacheRef.current.has(clip.mediaUrl)) {
+              const img = new Image();
+              img.crossOrigin = 'anonymous';
+              img.src = clip.mediaUrl;
+              cinemaImgCacheRef.current.set(clip.mediaUrl, img);
+            }
+          });
+
+          if (tvSoundEnabledRef.current && !menuOpenRef.current) {
+            activeMovie.clips.forEach((clip) => {
+              if (movieTime >= clip.startTime && movieTime <= clip.endTime && !triggeredTvClips.has(clip.id)) {
+                triggeredTvClips.add(clip.id);
+                if (clip.kind === 'speech' && clip.text) {
+                  speakMovieText(clip.text, clip.voiceStyle || 'sr_normal');
+                } else if (clip.kind === 'music_sfx') {
+                  soundEngine.playMovieEffect(clip.audioPreset || 'aplausos');
+                }
+              }
+            });
+          }
+
+          const nowPerf = performance.now();
+          if (nowPerf - lastScreenDrawMs >= 55) {
+            lastScreenDrawMs = nowPerf;
+            renderMovieFrameToContext(
+              cinemaData.screenCtx,
+              cinemaData.screenCanvas.width,
+              cinemaData.screenCanvas.height,
+              activeMovie,
+              movieTime,
+              cinemaImgCacheRef.current
+            );
+            cinemaData.screenTexture.needsUpdate = true;
+          }
+        }
+
+        if (!menuOpenRef.current) {
+          let cinemaPrompt = '';
+          for (const st of cinemaData.stations) {
+            st.markerMesh.rotation.y += dt * 1.7;
+            if (playerPos.distanceTo(st.position) < 3.6) {
+              cinemaPrompt = `${st.label}: ${st.actionText}`;
+              if (actionQueuedRef.current) {
+                actionQueuedRef.current = false;
+                if (st.id === 'editor') {
+                  setEditingMovie(createBlankMovie());
+                  setMovieEditorOpen(true);
+                } else {
+                  setTvSelectorOpen(true);
+                }
+              }
+              break;
+            }
+          }
+          setNearbyPrompt(cinemaPrompt);
+        }
+      }
+
+      // RO2016 Tool Action & Smoke
       if (ro2016Data) {
         ro2016Data.smokeCubes.forEach((cube, idx) => {
           cube.position.y = 11 + ((elapsed * 1.6 + idx * 1.3) % 5.5);
           cube.rotation.y += dt;
-        });
-
-        ro2016Data.npcs.forEach((npc) => {
-          npc.angle += dt * 0.45;
-          const nx = npc.center.x + Math.cos(npc.angle) * npc.radius;
-          const nz = npc.center.z + Math.sin(npc.angle) * npc.radius;
-          npc.avatar.root.position.set(nx, 0, nz);
-          npc.avatar.root.rotation.y = -npc.angle;
-          npc.avatar.animate(elapsed, dt, {
-            speed: 3.5,
-            isGrounded: true,
-            isSwimming: false,
-            isClimbing: false,
-            emote: 'idle',
-          });
         });
 
         if (actionQueuedRef.current) {
@@ -1435,7 +1906,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         }
       }
 
-      // Low-Poly World Wind Grass, Spinning Windmill, Ocean Waves & NPCs
+      // Low-Poly World Wind Grass, Spinning Windmill & Ocean Waves
       if (worldData) {
         if (worldData.grassMesh && windStrengthRef.current > 0.01) {
           const wAmp = 0.08 + windStrengthRef.current * 0.38;
@@ -1460,26 +1931,191 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           p.rotation.z += dt * (0.8 + windStrengthRef.current * 2.2);
         });
 
-        worldData.npcs.forEach((npc) => {
-          npc.angle += dt * 0.35;
-          const nx = npc.center.x + Math.cos(npc.angle) * npc.radius;
-          const nz = npc.center.z + Math.sin(npc.angle) * npc.radius;
-          const ny = Math.max(worldData!.waterLevel, worldData!.getHeightAt(nx, nz));
-          npc.avatar.root.position.set(nx, ny, nz);
-          npc.avatar.root.rotation.y = -npc.angle;
-          npc.avatar.animate(elapsed, dt, {
-            speed: 3.2,
-            isGrounded: ny > worldData!.waterLevel + 0.05,
-            isSwimming: ny <= worldData!.waterLevel + 0.05,
-            isClimbing: false,
-            emote: 'idle',
-          });
-        });
-
         if (actionQueuedRef.current) {
           actionQueuedRef.current = false;
           swingFrame = true;
         }
+      }
+
+      // Unified Dynamic AI Bots Simulation: Walk, Auto-Run, Jump, Swim & Interact
+      if (!menuOpenRef.current && dynamicBots.length > 0) {
+        // Pairwise bot-to-bot interaction check
+        for (let i = 0; i < dynamicBots.length; i++) {
+          const b1 = dynamicBots[i];
+          if (b1.interactTimer > 0 || b1.interactCooldown > 0) continue;
+          for (let j = i + 1; j < dynamicBots.length; j++) {
+            const b2 = dynamicBots[j];
+            if (b2.interactTimer > 0 || b2.interactCooldown > 0) continue;
+            const dist = b1.pos.distanceTo(b2.pos);
+            if (dist < 2.9) {
+              b1.interactTimer = 2.0;
+              b2.interactTimer = 2.0;
+              b1.interactCooldown = 12;
+              b2.interactCooldown = 12;
+              b1.emote = Math.random() > 0.35 ? 'saudacao' : 'vitoria';
+              b2.emote = Math.random() > 0.35 ? 'saudacao' : 'vitoria';
+              b1.yaw = Math.atan2(b2.pos.x - b1.pos.x, b2.pos.z - b1.pos.z);
+              b2.yaw = Math.atan2(b1.pos.x - b2.pos.x, b1.pos.z - b2.pos.z);
+              botChatCallbackRef.current?.(b1.name, b2.name);
+              break;
+            }
+          }
+        }
+
+        dynamicBots.forEach((bot) => {
+          bot.interactCooldown = Math.max(0, bot.interactCooldown - dt);
+          const groundY = getBotGroundY(bot.pos.x, bot.pos.z);
+          const inWater = waterY > -50 && bot.pos.y <= waterY + 0.08;
+
+          // If interacting with another bot, greet in place
+          if (bot.interactTimer > 0) {
+            bot.interactTimer -= dt;
+            bot.avatar.root.position.copy(bot.pos);
+            bot.avatar.root.rotation.y = bot.yaw;
+            bot.avatar.animate(elapsed, dt, {
+              speed: 0,
+              isGrounded: !inWater,
+              isSwimming: inWater,
+              isClimbing: false,
+              emote: bot.emote,
+            });
+            return;
+          }
+
+          // Greet nearby player briefly
+          const distToPlayer = bot.pos.distanceTo(playerPos);
+          if (distToPlayer < 3.4) {
+            const targetYaw = Math.atan2(playerPos.x - bot.pos.x, playerPos.z - bot.pos.z);
+            bot.yaw += (targetYaw - bot.yaw) * Math.min(1, dt * 8);
+            bot.avatar.root.position.copy(bot.pos);
+            bot.avatar.root.rotation.y = bot.yaw;
+            bot.avatar.animate(elapsed, dt, {
+              speed: 0,
+              isGrounded: !inWater,
+              isSwimming: inWater,
+              isClimbing: false,
+              emote: 'saudacao',
+            });
+            return;
+          }
+
+          // Sprint & jump autonomous timers
+          bot.sprintTimer -= dt;
+          if (bot.sprintTimer <= 0) {
+            bot.isSprinting = Math.random() < 0.55;
+            bot.sprintTimer = 2.5 + Math.random() * 4.5;
+          }
+
+          bot.jumpTimer -= dt;
+          if (bot.jumpTimer <= 0 && bot.isGrounded && !inWater) {
+            bot.velY = 9.4;
+            bot.isGrounded = false;
+            bot.jumpTimer = 2.8 + Math.random() * 5.2;
+          }
+
+          let moveSpd = 0;
+          if (bot.waitTimer > 0) {
+            bot.waitTimer -= dt;
+          } else {
+            const dx = bot.targetX - bot.pos.x;
+            const dz = bot.targetZ - bot.pos.z;
+            const distToTarget = Math.hypot(dx, dz);
+            if (distToTarget < 1.1) {
+              bot.waitTimer = 0.6 + Math.random() * 1.4;
+              const angle = Math.random() * Math.PI * 2;
+              const dist = 4 + Math.random() * bot.roamRadius;
+              bot.targetX = THREE.MathUtils.clamp(bot.homeX + Math.cos(angle) * dist, -58, 58);
+              bot.targetZ = THREE.MathUtils.clamp(bot.homeZ + Math.sin(angle) * dist, -58, 58);
+            } else {
+              const spd = inWater ? 4.2 : bot.baseSpeed * (bot.isSprinting ? 1.85 : 1.0);
+              moveSpd = spd;
+              let nx = bot.pos.x + (dx / distToTarget) * spd * dt;
+              let nz = bot.pos.z + (dz / distToTarget) * spd * dt;
+
+              // Simple solid collider push-out so bots steer cleanly around buildings/machines
+              let blocked = false;
+              for (const box of colliders) {
+                if (bot.pos.y >= box.maxY - 0.35) continue;
+                if (nx > box.minX - 0.55 && nx < box.maxX + 0.55 && nz > box.minZ - 0.55 && nz < box.maxZ + 0.55) {
+                  blocked = true;
+                  break;
+                }
+              }
+              if (blocked) {
+                const angle = Math.random() * Math.PI * 2;
+                bot.targetX = THREE.MathUtils.clamp(bot.homeX + Math.cos(angle) * bot.roamRadius, -58, 58);
+                bot.targetZ = THREE.MathUtils.clamp(bot.homeZ + Math.sin(angle) * bot.roamRadius, -58, 58);
+                if (bot.isGrounded && !inWater) {
+                  bot.velY = 8.8;
+                  bot.isGrounded = false;
+                }
+              } else {
+                bot.pos.x = nx;
+                bot.pos.z = nz;
+              }
+
+              const targetYaw = Math.atan2(dx, dz);
+              let diff = targetYaw - bot.yaw;
+              while (diff > Math.PI) diff -= Math.PI * 2;
+              while (diff < -Math.PI) diff += Math.PI * 2;
+              bot.yaw += diff * Math.min(1, dt * 8);
+            }
+          }
+
+          // Vertical physics & water swimming buoyancy
+          if (inWater) {
+            bot.velY = 0;
+            bot.pos.y = waterY - 0.24 + Math.sin(elapsed * 2.8 + bot.homeX) * 0.08;
+            bot.isGrounded = false;
+          } else {
+            bot.velY -= 24 * dt;
+            bot.pos.y += bot.velY * dt;
+            const nextGround = getBotGroundY(bot.pos.x, bot.pos.z);
+            if (bot.pos.y <= nextGround) {
+              bot.pos.y = nextGround;
+              bot.velY = 0;
+              bot.isGrounded = true;
+            } else {
+              bot.isGrounded = false;
+            }
+          }
+
+          bot.avatar.root.position.copy(bot.pos);
+          bot.avatar.root.rotation.y = bot.yaw;
+          bot.avatar.animate(elapsed, dt, {
+            speed: moveSpd,
+            isGrounded: bot.isGrounded,
+            isSwimming: inWater,
+            isClimbing: false,
+            emote: 'idle',
+          });
+        });
+      }
+
+      // Track real-time player activity so AI Bots always know what the player is doing
+      if (emoteRef.current !== 'idle') {
+        playerActivityRef.current = `fazendo a pose ${emoteRef.current}`;
+      } else if (isClimbing) {
+        playerActivityRef.current = 'escalando uma escada alta';
+      } else if (isSwimming) {
+        playerActivityRef.current = 'nadando no oceano';
+      } else if (game.ruleType === 'cinema') {
+        playerActivityRef.current = movieEditorOpen
+          ? 'criando um filme no editor do Faça Seu Filme'
+          : 'assistindo ao filme na tela do cinema';
+      } else if (game.ruleType === 'myindustry') {
+        playerActivityRef.current =
+          placedMachinesRef.current.size === 0
+            ? 'planejando o terreno vazio do MyIndustry'
+            : `operando ${placedMachinesRef.current.size} máquinas industriais`;
+      } else if (game.ruleType === 'supermarket') {
+        playerActivityRef.current = `trabalhando como ${marketRoleRef.current} no Mercado Suíço`;
+      } else if (game.ruleType === 'ro2016') {
+        playerActivityRef.current = `usando a ferramenta ${roToolRef.current} no RO2016`;
+      } else if (curSpeed > 0.5) {
+        playerActivityRef.current = `explorando ${game.title} (${scoreCountRef.current}/${game.targetCount})`;
+      } else {
+        playerActivityRef.current = `observando a paisagem de ${game.title}`;
       }
 
       // MyIndustry placed machine spinner animations
@@ -1493,21 +2129,10 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         });
       }
 
-      // Rocorp Studio water waves & NPC idle animations
-      if (studioTerrainData) {
-        if (studioTerrainData.waterMesh) {
-          studioTerrainData.waterMesh.position.y =
-            studioTerrainData.waterLevel + Math.sin(elapsed * 1.4) * 0.12;
-        }
-        studioNpcRigs.forEach((rig) => {
-          rig.animate(elapsed, dt, {
-            speed: 0,
-            isGrounded: true,
-            isSwimming: false,
-            isClimbing: false,
-            emote: 'saudacao',
-          });
-        });
+      // Rocorp Studio water waves
+      if (studioTerrainData && studioTerrainData.waterMesh) {
+        studioTerrainData.waterMesh.position.y =
+          studioTerrainData.waterLevel + Math.sin(elapsed * 1.4) * 0.12;
       }
 
       // Collectibles check (RO2016 + Low-Poly Worlds)
@@ -1532,7 +2157,8 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       }
 
       // Rain particle animation
-      rainPoints.visible = rainEnabledRef.current && game.biome !== 'swiss_market';
+      rainPoints.visible =
+        rainEnabledRef.current && game.biome !== 'swiss_market' && game.biome !== 'cinema_theater';
       if (rainPoints.visible) {
         const posArr = rainGeo.attributes.position.array as Float32Array;
         for (let i = 0; i < rainCount; i++) {
@@ -1555,7 +2181,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         playerPos.y + 1.8 + vertD,
         playerPos.z + Math.cos(camYaw) * horizD
       );
-      if (game.biome === 'swiss_market') {
+      if (game.biome === 'swiss_market' || game.biome === 'cinema_theater') {
         _camDesired.y = Math.min(_camDesired.y, 12.2);
       }
       camera.position.lerp(_camDesired, Math.min(1, dt * 10));
@@ -1602,17 +2228,33 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
   const handleSendChat = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      const text = chatInput.trim();
-      if (!text) return;
+      const rawText = chatInput.trim();
+      if (!rawText) return;
       setChatInput('');
+
+      // Minor-safe chat moderation (censors profanity, politics, accidents, spam, toxicity with ***; preserves Jesus, Deus, São Brás, São Bento)
+      const mod = moderateChatMessage(rawText);
 
       const myMsg: ChatMessage = {
         id: `m-${Date.now()}`,
         author: account.username,
-        text,
+        text: mod.sanitized,
         timestamp: 'Agora',
       };
-      setChatMessages((prev) => [...prev.slice(-24), myMsg]);
+      setChatMessages((prev) => {
+        const next = [...prev.slice(-22), myMsg];
+        if (mod.flagged && mod.botWarning) {
+          next.push({
+            id: `mod-${Date.now()}`,
+            author: 'Moderador Bot',
+            text: mod.botWarning,
+            timestamp: 'Agora',
+            isSystem: true,
+            isBot: true,
+          });
+        }
+        return next;
+      });
 
       if (game.studioProject && !game.studioProject.chatConfig.allowAiReplies) {
         return;
@@ -1621,6 +2263,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
       const activeNames = game.studioProject?.chatConfig.npcNames.length
         ? game.studioProject.chatConfig.npcNames
         : ROOM_PLAYER_NAMES;
+      const langObj = getLanguageByCode(selectedLanguageCode);
 
       try {
         const res = await fetch('/api/ai/chat-reply', {
@@ -1629,9 +2272,12 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           body: JSON.stringify({
             gameTitle: game.title,
             biome: game.biome,
-            playerMessage: text,
+            playerMessage: mod.sanitized,
             roomPlayers: activeNames,
             senderName: account.username,
+            languageName: langObj.name,
+            serverCountry: server.country,
+            playerActivity: playerActivityRef.current,
           }),
         });
         if (res.ok) {
@@ -1639,9 +2285,10 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           if (Array.isArray(data.replies) && data.replies.length > 0) {
             const incoming: ChatMessage[] = data.replies.map((r: { author: string; text: string }, idx: number) => ({
               id: `ai-${Date.now()}-${idx}`,
-              author: r.author || activeNames[idx % activeNames.length],
-              text: r.text,
+              author: `${r.author || activeNames[idx % activeNames.length]} [Bot]`,
+              text: moderateChatMessage(r.text).sanitized,
               timestamp: 'Agora',
+              isBot: true,
             }));
             setTimeout(() => {
               setChatMessages((prev) => [...prev.slice(-24), ...incoming]);
@@ -1650,29 +2297,26 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           }
         }
       } catch {
-        // Use natural contextual player reply below if API offline
+        // Use context-aware 53-language bot reply below if API offline
       }
 
       setTimeout(() => {
         const responder = activeNames[Math.floor(Math.random() * activeNames.length)];
-        const lower = text.toLowerCase();
+        const vocabSample = langObj.vocab[Math.floor(Math.random() * langObj.vocab.length)];
+        const lower = mod.sanitized.toLowerCase();
         const fallback =
           game.ruleType === 'supermarket' && lower.includes('gerente')
-            ? 'Para virar gerente precisa juntar 150 moedas ou pegar o passe!'
-            : game.ruleType === 'ro2016'
-            ? 'Concordo! Essa baseplate de pinos de 2016 ficou igualzinha.'
+            ? `${vocabSample} Para virar gerente precisa juntar 150 moedas!`
             : game.ruleType === 'myindustry'
-            ? 'Dica: coloque bombas no rio à esquerda e use tubos de ferro ou plástico para evitar vazamentos e poluição!'
-            : game.ruleType === 'studio_custom'
-            ? `Adorei esse mapa criado no Rocorp Studio! Estou jogando em ${game.title}.`
-            : 'Boa! Estou indo para o centro do mapa agora.';
+            ? `${vocabSample} Vi você ${playerActivityRef.current}!`
+            : `${vocabSample} (${playerActivityRef.current})`;
         setChatMessages((prev) => [
           ...prev.slice(-24),
-          { id: `fb-${Date.now()}`, author: responder, text: fallback, timestamp: 'Agora' },
+          { id: `fb-${Date.now()}`, author: `${responder} [Bot]`, text: fallback, timestamp: 'Agora', isBot: true },
         ]);
       }, 700);
     },
-    [chatInput, account.username, game.title, game.biome, game.ruleType, game.studioProject]
+    [chatInput, account.username, game.title, game.biome, game.ruleType, game.studioProject, selectedLanguageCode, server.country]
   );
 
   const handleToggleMute = () => {
@@ -1730,11 +2374,12 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
         </div>
       )}
 
-      {/* TOP-LEFT HUD: Menu Button + Title + Objective + Chat */}
-      <div className="absolute top-3 left-3 z-20 flex flex-col gap-2.5 max-w-[340px] pointer-events-none">
-        <div className="flex items-center gap-2 pointer-events-auto">
+      {/* TOP-LEFT HUD: Menu Button + Near-Menu AI Assistant + Cinema Actions + Title + Chat */}
+      <div className="absolute top-3 left-3 z-20 flex flex-col gap-2.5 max-w-[380px] pointer-events-none">
+        <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
           <button
             type="button"
+            data-assistant-id="hud-btn-menu"
             onClick={() => setMenuOpen((o) => !o)}
             className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#0B101D]/92 hover:bg-[#131C30] border border-slate-700/80 text-white rounded-xl text-xs font-semibold transition-colors whitespace-nowrap"
           >
@@ -1742,9 +2387,21 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
             <span>Menu</span>
           </button>
 
+          <AssistantWidget
+            compact
+            contextSummary={`Jogando "${game.title}" (${game.ruleType}). ${
+              movieEditorOpen
+                ? 'O Editor de Filme está aberto agora (Timeline, Texto, Fala em Voz Alta, Adesivo, Mídia URL, Desfazer/Refazer e Publicar).'
+                : game.ruleType === 'cinema'
+                ? 'Dentro do Cinema 3D Faça Seu Filme, onde há botões Editar Filme e TV do Cinema.'
+                : ''
+            }`}
+          />
+
           {(!game.studioProject || game.studioProject.chatConfig.enabled) && (
             <button
               type="button"
+              data-assistant-id="hud-btn-chat"
               onClick={() => setChatOpen((o) => !o)}
               className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0B101D]/92 hover:bg-[#131C30] border border-slate-700/80 text-slate-200 rounded-xl text-xs font-medium transition-colors whitespace-nowrap"
             >
@@ -1755,12 +2412,54 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
 
           <button
             type="button"
+            data-assistant-id="hud-btn-ambiente"
             onClick={() => setEnvDrawerOpen((o) => !o)}
             className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0B101D]/92 hover:bg-[#131C30] border border-slate-700/80 text-slate-200 rounded-xl text-xs font-medium transition-colors whitespace-nowrap"
           >
             <Settings className="w-4 h-4 text-blue-400" />
             <span>Ambiente e Áudio</span>
           </button>
+
+          <button
+            type="button"
+            data-assistant-id="hud-btn-anuncio"
+            onClick={() => setInGameAdOpen(true)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap ${
+              game.hasInGameAds
+                ? 'bg-amber-400 hover:bg-amber-300 border-amber-300 text-slate-950'
+                : 'bg-[#0B101D]/92 hover:bg-[#131C30] border-amber-500/50 text-amber-300'
+            }`}
+          >
+            <Tv className="w-4 h-4" />
+            <span>Anúncio (+50)</span>
+          </button>
+
+          {game.ruleType === 'cinema' && (
+            <>
+              <button
+                type="button"
+                data-assistant-id="cinema-btn-editar"
+                onClick={() => {
+                  setEditingMovie(createBlankMovie());
+                  setMovieEditorOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-400 hover:bg-rose-300 text-zinc-950 rounded-xl text-xs font-bold transition-colors whitespace-nowrap"
+              >
+                <Clapperboard className="w-4 h-4" />
+                <span>Editar Filme</span>
+              </button>
+
+              <button
+                type="button"
+                data-assistant-id="cinema-btn-tv"
+                onClick={() => setTvSelectorOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-zinc-800 hover:bg-zinc-700 border border-rose-400/50 text-white rounded-xl text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                <Film className="w-4 h-4 text-rose-400" />
+                <span>TV do Cinema</span>
+              </button>
+            </>
+          )}
         </div>
 
         {/* Game Objective HUD Strip */}
@@ -1773,7 +2472,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
             </span>
           </div>
           <p className="text-[11px] text-slate-300 leading-snug">{game.objectiveText}</p>
-          {game.ruleType !== 'supermarket' && game.ruleType !== 'myindustry' && (
+          {game.ruleType !== 'supermarket' && game.ruleType !== 'myindustry' && game.ruleType !== 'cinema' && (
             <p className="text-[11px] font-mono tabular-nums text-blue-400">
               Progresso: {scoreCount}/{game.targetCount}
               {completedBanner ? ' · Objetivo concluído!' : ''}
@@ -1781,10 +2480,28 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           )}
         </div>
 
-        {/* Interactive Multiplayer Chat Window */}
+        {/* Interactive Multiplayer Chat Window with 53-Language Bot Selector */}
         {chatOpen && (!game.studioProject || game.studioProject.chatConfig.enabled) && (
-          <div className="w-80 bg-[#0B101D]/90 border border-slate-800 rounded-xl overflow-hidden pointer-events-auto flex flex-col">
-            <div className="max-h-44 overflow-y-auto p-3 space-y-1.5 text-xs">
+          <div className="w-80 bg-[#0B101D]/92 border border-slate-800 rounded-xl overflow-hidden pointer-events-auto flex flex-col">
+            <div className="px-3 py-1.5 bg-[#07090F] border-b border-slate-800 flex items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1 text-slate-300 truncate">
+                <Globe className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <span className="truncate">{server.country}</span>
+              </span>
+              <select
+                aria-label="Idioma dos Bots e Chat"
+                value={selectedLanguageCode}
+                onChange={(e) => onChangeLanguage(e.target.value)}
+                className="bg-[#0F1420] border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-white outline-none max-w-[140px]"
+              >
+                {ROCORP_53_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.nativeName}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="max-h-40 overflow-y-auto p-3 space-y-1.5 text-xs">
               {chatMessages.map((msg) => (
                 <div key={msg.id} className="leading-relaxed">
                   <span
@@ -1803,7 +2520,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
                 type="text"
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Digite no chat do servidor..."
+                placeholder="Chat seguro para menores..."
                 className="flex-1 px-3 py-2 bg-transparent text-xs text-white placeholder-slate-500 outline-none"
               />
               <button
@@ -1816,6 +2533,79 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
             </form>
           </div>
         )}
+
+        {/* Dynamic Simulator Money / Cash Panel (Yellow or Green Theme) */}
+        <div
+          className={`pointer-events-auto rounded-xl border p-3 space-y-2 ${
+            simTheme === 'yellow'
+              ? 'bg-amber-950/92 border-amber-400/70'
+              : 'bg-emerald-950/92 border-emerald-500/70'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-display font-bold text-white inline-flex items-center gap-1.5">
+              <TrendingUp
+                className={`w-3.5 h-3.5 ${simTheme === 'yellow' ? 'text-amber-300' : 'text-emerald-300'}`}
+              />
+              <span>Simulador Dinheiro · Nível {simLevel}</span>
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSimTheme('green')}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                  simTheme === 'green' ? 'bg-emerald-500 text-slate-950' : 'bg-black/30 text-slate-300'
+                }`}
+              >
+                Verde
+              </button>
+              <button
+                type="button"
+                onClick={() => setSimTheme('yellow')}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                  simTheme === 'yellow' ? 'bg-amber-400 text-slate-950' : 'bg-black/30 text-slate-300'
+                }`}
+              >
+                Amarelo
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <p
+                className={`text-lg font-display font-bold font-mono tabular-nums leading-none ${
+                  simTheme === 'yellow' ? 'text-amber-300' : 'text-emerald-300'
+                }`}
+              >
+                $ {simCash.toLocaleString('pt-BR')}
+              </p>
+              <p className="text-[10px] text-slate-300 mt-0.5 tabular-nums">
+                Evento {eventMultiplier}x RoCoins ativo
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={simCash < 250}
+              onClick={() => {
+                if (simCash < 250) return;
+                const reward = Math.round(12 * eventMultiplier);
+                setSimCash((c) => c - 250);
+                setSimLevel((l) => l + 1);
+                onEarnCoins(reward);
+                soundEngine.playCash();
+              }}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap ${
+                simCash >= 250
+                  ? simTheme === 'yellow'
+                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                    : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                  : 'bg-black/35 text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              {simCash >= 250 ? `Vender (+${Math.round(12 * eventMultiplier)} RoCoins)` : 'Meta $ 250'}
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* TOP-RIGHT HUD: RO2016 Authentic 2016 Leaderboard OR Swiss Market Role/Salary Panel */}
@@ -1888,9 +2678,56 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           onRotate={() => setRotationStep((r) => (r + 1) % 4)}
           onClearAll={() => clearIndustryRef.current?.()}
         />
+      ) : game.ruleType === 'cinema' ? (
+        (() => {
+          const activeMovie =
+            cinemaMovies.find((m) => m.id === activeTvMovieId) ||
+            cinemaMovies[0] ||
+            INITIAL_CINEMA_MOVIES[0];
+          return (
+            <div className="absolute top-3 right-3 z-20 w-72 bg-[#2B2D31]/95 border border-rose-400/50 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <Film className="w-4 h-4 text-rose-400" />
+                  <span>Em Cartaz na TV (1 por vez)</span>
+                </div>
+                <span className="text-[10px] font-mono text-rose-300">
+                  {activeMovie.durationSec}s
+                </span>
+              </div>
+              <div className="bg-[#1E1F22] border border-zinc-700 rounded-lg p-2.5 space-y-1">
+                <p className="text-xs font-bold text-white truncate">{activeMovie.title}</p>
+                <p className="text-[11px] text-zinc-300 truncate">
+                  Por {activeMovie.creator} ·{' '}
+                  {activeMovie.visibility === 'publico' ? 'Público' : 'Privado'}
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTvSoundEnabled((v) => !v)}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold border transition-colors ${
+                    tvSoundEnabled
+                      ? 'bg-rose-400 border-rose-300 text-zinc-950'
+                      : 'bg-[#1E1F22] border-zinc-700 text-white hover:bg-zinc-800'
+                  }`}
+                >
+                  {tvSoundEnabled ? 'Som da TV: Ligado' : 'Ouvir TV do Cinema'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTvSelectorOpen(true)}
+                  className="py-1.5 px-2 rounded-lg text-[11px] font-semibold bg-[#1E1F22] hover:bg-zinc-800 border border-zinc-700 text-rose-300 transition-colors"
+                >
+                  Trocar Filme
+                </button>
+              </div>
+            </div>
+          );
+        })()
       ) : (
         <div className="absolute top-3 right-3 z-20 px-3.5 py-2 bg-[#0B101D]/90 border border-slate-800 rounded-xl text-xs text-slate-300 flex items-center gap-3">
-          <span>{server.name}</span>
+          <span>{server.name} · {server.country}</span>
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">{server.pingMs} ms</span>
           {gamepadConnected && (
@@ -1977,10 +2814,25 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           ))}
         </div>
 
-        {/* Controls & Quick Mute */}
+        {/* Controls, Correr (Run) Button & Quick Mute */}
         <div className="flex items-center gap-1 pl-2 border-l border-slate-800">
           <button
             type="button"
+            data-assistant-id="hud-btn-correr"
+            onClick={() => setIsSprintingToggle((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+              isSprintingToggle
+                ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>{isSprintingToggle ? 'Correndo' : 'Correr'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-assistant-id="hud-btn-joystick"
             onClick={() => setJoystickEnabled((v) => !v)}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               joystickEnabled
@@ -1994,6 +2846,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
 
           <button
             type="button"
+            data-assistant-id="hud-btn-som"
             onClick={handleToggleMute}
             aria-label={muted ? 'Ativar som' : 'Silenciar som'}
             className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white"
@@ -2049,10 +2902,21 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setIsSprintingToggle((v) => !v)}
+              className={`w-16 h-11 rounded-xl border text-xs font-bold ${
+                isSprintingToggle
+                  ? 'bg-emerald-500 border-emerald-300 text-slate-950'
+                  : 'bg-slate-900/90 border-slate-600 text-white'
+              }`}
+            >
+              {isSprintingToggle ? 'Correndo' : 'Correr'}
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 actionQueuedRef.current = true;
               }}
-              className="w-16 h-12 rounded-xl bg-slate-900/90 border border-slate-600 text-white text-xs font-semibold"
+              className="w-16 h-11 rounded-xl bg-slate-900/90 border border-slate-600 text-white text-xs font-semibold"
             >
               Ação
             </button>
@@ -2300,7 +3164,7 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
                       className="px-3 py-1.5 rounded-lg bg-[#07090F] border border-slate-800 flex items-center justify-between text-xs text-slate-300"
                     >
                       <span>{p}</span>
-                      <span className="text-slate-500">Conectado</span>
+                      <span className="text-emerald-400">Bot Inteligente</span>
                     </div>
                   ))}
                 </div>
@@ -2309,23 +3173,32 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
               <div className="space-y-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
                   <Shield className="w-4 h-4 text-emerald-400" />
-                  <span>Servidores</span>
+                  <span>Servidores Internacionais ({SERVERS_DIRECTORY.length})</span>
                 </div>
-                <div className="grid grid-cols-1 gap-1.5">
+                <div className="max-h-44 overflow-y-auto grid grid-cols-1 gap-1.5 pr-1">
                   {SERVERS_DIRECTORY.map((srv) => (
                     <button
                       key={srv.id}
                       type="button"
                       onClick={() => {
                         onSelectServer(srv);
+                        onChangeLanguage(srv.languageCode);
+                        const srvLang = getLanguageByCode(srv.languageCode);
                         setChatMessages((prev) => [
-                          ...prev,
+                          ...prev.slice(-22),
                           {
                             id: `srv-${Date.now()}`,
                             author: 'ROCOrp',
-                            text: `Conectado ao servidor ${srv.name} (${srv.region}, ${srv.pingMs} ms).`,
+                            text: `Conectado a ${srv.name} (${srv.country} · ${srv.languageName}, ${srv.pingMs} ms).`,
                             timestamp: 'Agora',
                             isSystem: true,
+                          },
+                          {
+                            id: `srv-bot-${Date.now()}`,
+                            author: `${ROOM_PLAYER_NAMES[0]} [Bot]`,
+                            text: srvLang.greeting,
+                            timestamp: 'Agora',
+                            isBot: true,
                           },
                         ]);
                       }}
@@ -2335,8 +3208,10 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
                           : 'bg-[#07090F] border-slate-800 text-slate-300 hover:border-slate-700'
                       }`}
                     >
-                      <span className="font-medium">{srv.name}</span>
-                      <span className="font-mono tabular-nums text-slate-400">
+                      <span className="font-medium truncate">
+                        {srv.name} · {srv.country} ({srv.languageName})
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-400 shrink-0 ml-2">
                         {srv.players}/{srv.maxPlayers} · {srv.pingMs} ms
                       </span>
                     </button>
@@ -2365,6 +3240,159 @@ export const PlayMode3D: React.FC<PlayMode3DProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Fullscreen In-Game Rewarded ROCOrp Ad */}
+      {inGameAdOpen && (
+        <GoogleAdModal
+          contextGameTitle={game.title}
+          onReward={(coins) => {
+            onEarnCoins(coins);
+            soundEngine.playCash();
+          }}
+          onClose={() => setInGameAdOpen(false)}
+        />
+      )}
+
+      {/* Faça Seu Filme: Gray + Light Red + White Movie Editor */}
+      {movieEditorOpen && editingMovie && (
+        <MovieEditorModal
+          initialMovie={editingMovie}
+          username={account.username}
+          onPublishMovie={(published, projectOnCinemaTv) => {
+            setCinemaMovies((prev) => {
+              const exists = prev.some((m) => m.id === published.id);
+              if (exists) return prev.map((m) => (m.id === published.id ? published : m));
+              return [published, ...prev];
+            });
+            if (projectOnCinemaTv) {
+              setActiveTvMovieId(published.id);
+              setTvSoundEnabled(true);
+            }
+            setScoreCount((c) => c + 1);
+            onEarnCoins(20);
+            soundEngine.playCash();
+            setMovieEditorOpen(false);
+          }}
+          onClose={() => {
+            stopMovieSpeech();
+            setMovieEditorOpen(false);
+          }}
+        />
+      )}
+
+      {/* Faça Seu Filme: TV do Cinema Movie Picker (1 Filme por Vez) */}
+      {tvSelectorOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-[#2B2D31] border border-rose-400/50 rounded-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 bg-[#1E1F22] border-b border-zinc-700 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Film className="w-5 h-5 text-rose-400" />
+                <div>
+                  <h2 className="text-base font-display font-bold text-white">
+                    Tela da TV do Cinema (1 Filme por Vez)
+                  </h2>
+                  <p className="text-xs text-zinc-300">
+                    Escolha qual filme publicado será exibido na tela gigante para todos no cinema.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTvSelectorOpen(false)}
+                className="p-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3">
+              {cinemaMovies
+                .filter(
+                  (m) =>
+                    m.visibility === 'publico' ||
+                    m.creator.toLowerCase() === account.username.toLowerCase()
+                )
+                .map((mov) => {
+                  const isPlaying = mov.id === activeTvMovieId;
+                  return (
+                    <div
+                      key={mov.id}
+                      className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        isPlaying
+                          ? 'bg-[#383A40] border-rose-400'
+                          : 'bg-[#1E1F22] border-zinc-700'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-bold text-white truncate">{mov.title}</h3>
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-zinc-700 text-white">
+                            {mov.visibility === 'publico' ? 'Público' : 'Privado'}
+                          </span>
+                          {isPlaying && (
+                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-400 text-zinc-950">
+                              Passando na TV Agora
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-zinc-300 line-clamp-2">{mov.description}</p>
+                        <p className="text-[11px] text-zinc-400">
+                          Criador: {mov.creator}
+                          {mov.collaborators.length > 0
+                            ? ` · Colaboradores: ${mov.collaborators.join(', ')}`
+                            : ''}{' '}
+                          · {mov.durationSec}s · Tags: {mov.tags.join(', ')}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTvMovieId(mov.id);
+                            setTvSoundEnabled(true);
+                            setTvSelectorOpen(false);
+                          }}
+                          className="px-3.5 py-2 rounded-lg bg-rose-400 hover:bg-rose-300 text-zinc-950 text-xs font-bold whitespace-nowrap"
+                        >
+                          Passar na TV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingMovie(mov);
+                            setTvSelectorOpen(false);
+                            setMovieEditorOpen(true);
+                          }}
+                          className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-white text-xs font-semibold whitespace-nowrap"
+                        >
+                          Editar
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+
+            <div className="px-5 py-3 bg-[#1E1F22] border-t border-zinc-700 flex items-center justify-between">
+              <span className="text-xs text-zinc-300">
+                A tela do cinema exibe 1 filme por vez.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingMovie(createBlankMovie());
+                  setTvSelectorOpen(false);
+                  setMovieEditorOpen(true);
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-400 hover:bg-rose-300 text-zinc-950 text-xs font-bold"
+              >
+                Criar Novo Filme
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

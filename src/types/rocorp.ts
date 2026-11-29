@@ -6,7 +6,18 @@ export type Gender = 'Masculino' | 'Feminino';
 
 export type EmoteType = 'idle' | 'saudacao' | 'vitoria' | 'meditacao';
 
+export type SimulatorTheme = 'green' | 'yellow';
+
+export type GameCategory =
+  | 'cinema'
+  | 'industria'
+  | 'esportes'
+  | 'terror'
+  | 'aventura'
+  | 'simulacao';
+
 export type MapBiome =
+  | 'cinema_theater'
   | 'myindustry'
   | 'swiss_market'
   | 'ro2016_classic'
@@ -29,6 +40,7 @@ export type MapBiome =
   | 'studio_custom';
 
 export type GameRuleType =
+  | 'cinema'
   | 'myindustry'
   | 'supermarket'
   | 'ro2016'
@@ -148,12 +160,25 @@ export interface GameComment {
   likes: number;
 }
 
+export interface GameEventInfo {
+  id: string;
+  title: string;
+  type: 'Evento' | 'Atualização';
+  description: string;
+  startDate: string;
+  endDate: string;
+  coinMultiplier: number;
+  estimatedProfit: number;
+  active: boolean;
+}
+
 export interface GameDefinition {
   id: string;
   title: string;
   creator: string;
   description: string;
   irla: IRLARating;
+  category?: GameCategory;
   biome: MapBiome;
   ruleType: GameRuleType;
   thumbnailUrl?: string;
@@ -164,16 +189,20 @@ export interface GameDefinition {
   };
   likes: number;
   dislikes: number;
+  favoritesCount?: number;
   activePlayers: number;
   defaultTime: TimeOfDay;
   defaultRain: boolean;
   defaultSkyboxUrl: string;
   defaultMusicTrack: 'swiss_folk' | 'ro2016_chiptune' | 'nordic_ambient' | 'night_lofi';
   objectiveText: string;
+  rules?: string[];
+  events?: GameEventInfo[];
   targetCount: number;
   passes: GamePassItem[];
   comments: GameComment[];
   isAIGenerated?: boolean;
+  hasInGameAds?: boolean;
   studioProject?: StudioProjectData;
 }
 
@@ -205,10 +234,39 @@ export interface UserAccount {
 export interface ServerInstance {
   id: string;
   name: string;
+  country: string;
   region: string;
+  languageCode: string;
+  languageName: string;
   players: number;
   maxPlayers: number;
   pingMs: number;
+}
+
+export interface LanguageOption {
+  code: string;
+  name: string;
+  nativeName: string;
+  country: string;
+  greeting: string;
+  vocab: string[];
+}
+
+export interface ShortVideoItem {
+  id: string;
+  gameId: string;
+  gameTitle: string;
+  creator: string;
+  caption: string;
+  biome: MapBiome;
+  accentHex: string;
+  secondaryHex: string;
+  likes: number;
+  saves: number;
+  shares: number;
+  views: number;
+  durationSec: number;
+  comments: GameComment[];
 }
 
 export interface ChatMessage {
@@ -217,4 +275,57 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
   isSystem?: boolean;
+  isBot?: boolean;
 }
+
+export type MovieVoiceStyle =
+  | 'sr_normal'
+  | 'robo'
+  | 'balao'
+  | 'pessoa'
+  | 'monstro'
+  | 'crianca';
+
+export type MovieLayerTrack = 'video' | 'adesivo' | 'audio';
+export type MovieLayerKind = 'text' | 'sticker' | 'media_image' | 'media_video' | 'speech' | 'music_sfx';
+export type MovieTexturePattern = 'liso' | 'grade' | 'listras' | 'estrelas' | 'cinema' | 'xadrez';
+export type MovieAnimationPreset = 'parado' | 'deslizar' | 'pulsar' | 'girar' | 'quicar' | 'flutuar';
+
+export interface MovieClipItem {
+  id: string;
+  track: MovieLayerTrack;
+  kind: MovieLayerKind;
+  label: string;
+  startTime: number;
+  endTime: number;
+  x: number; // percentage 0..100
+  y: number; // percentage 0..100
+  scale: number; // 0.3..3
+  rotation: number; // degrees -180..180
+  opacity: number; // 0.1..1
+  colorHex: string;
+  text?: string;
+  stickerId?: string;
+  mediaUrl?: string;
+  voiceStyle?: MovieVoiceStyle;
+  audioPreset?: string;
+  animation: MovieAnimationPreset;
+}
+
+export interface MovieProject {
+  id: string;
+  title: string;
+  description: string;
+  tags: string[];
+  collaborators: string[];
+  visibility: 'publico' | 'privado';
+  durationSec: number;
+  backgroundHex: string;
+  backgroundSecondaryHex: string;
+  texturePattern: MovieTexturePattern;
+  backgroundMediaUrl?: string;
+  clips: MovieClipItem[];
+  creator: string;
+  updatedAt: string;
+}
+

@@ -33,15 +33,27 @@ async function startServer() {
     res.json({ ok: true, service: 'rocorp-server' });
   });
 
-  // AI-powered in-game multiplayer chat replies from NPC/room players
+  // AI-powered in-game multiplayer chat replies from NPC/room bots aware of player actions & 53+ languages
   app.post('/api/ai/chat-reply', async (req, res) => {
     try {
-      const { gameTitle, biome, playerMessage, roomPlayers, senderName } = req.body as {
+      const {
+        gameTitle,
+        biome,
+        playerMessage,
+        roomPlayers,
+        senderName,
+        languageName,
+        serverCountry,
+        playerActivity,
+      } = req.body as {
         gameTitle?: string;
         biome?: string;
         playerMessage?: string;
         roomPlayers?: string[];
         senderName?: string;
+        languageName?: string;
+        serverCountry?: string;
+        playerActivity?: string;
       };
 
       if (!playerMessage || typeof playerMessage !== 'string') {
@@ -58,12 +70,14 @@ async function startServer() {
       const playersList = Array.isArray(roomPlayers) && roomPlayers.length > 0
         ? roomPlayers.join(', ')
         : 'LucasBR, Sofia_CH, LukasNord';
+      const targetLang = languageName || 'Português (Brasil)';
+      const activityNote = playerActivity || 'explorando o mapa 3D';
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
-        contents: `Você controla jogadores online dentro do servidor do jogo "${gameTitle ?? 'ROCOrp'}" (cenário: ${biome ?? '3D'}). Jogadores disponíveis na sala: ${playersList}. O jogador "${senderName ?? 'Jogador'}" acabou de dizer no chat: "${playerMessage}". Gere 1 ou 2 respostas curtas, naturais e amigáveis em português do Brasil (sem usar nenhum emoji) como se fossem outros jogadores reais respondendo no chat do jogo.`,
+        contents: `Você controla jogadores bots amigáveis no servidor (${serverCountry ?? 'Brasil'}) do jogo "${gameTitle ?? 'ROCOrp'}" (cenário: ${biome ?? '3D'}). Idioma ativo do servidor/bot: ${targetLang}. Jogadores disponíveis na sala: ${playersList}. O jogador "${senderName ?? 'Jogador'}" está neste momento: "${activityNote}", e acabou de dizer no chat: "${playerMessage}". Gere 1 ou 2 respostas curtas, naturais e animadas estilo jogador de Roblox/Minecraft reagindo ao que o jogador está fazendo, no idioma ${targetLang} (ou se for um termo universal de jogo, mantenha natural e amigável). NUNCA use emojis e mantenha conteúdo 100% seguro e alegre para menores de idade.`,
         config: {
-          systemInstruction: 'Responda apenas JSON válido. Nunca use emojis em nenhuma resposta. Mantenha falas curtas (máximo 14 palavras por mensagem), naturais para chat de jogo 3D.',
+          systemInstruction: 'Responda apenas JSON válido. Nunca use emojis em nenhuma resposta. Nunca mencione política, violência, acidentes reais ou palavrões. Palavras respeitosas como Deus ou Jesus são permitidas. Mantenha falas curtas (máximo 15 palavras por mensagem), naturais para bots inteligentes estilo Roblox/Minecraft.',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -153,6 +167,76 @@ async function startServer() {
       res.json({ game: gameSpec });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Erro ao gerar jogo com IA.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // AI-powered ROCOrp Interactive Assistant (detects visible UI buttons & guides players across all games and Movie Editor)
+  app.post('/api/ai/assistant-guide', async (req, res) => {
+    try {
+      const { question, contextSummary, visibleControls } = req.body as {
+        question?: string;
+        contextSummary?: string;
+        visibleControls?: { id: string; label: string }[];
+      };
+
+      if (!question || typeof question !== 'string' || !question.trim()) {
+        res.status(400).json({ error: 'Escreva uma pergunta para a Assistente ROCOrp.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Chave API do Google AI Studio (GEMINI_API_KEY) não configurada em Settings > Secrets.',
+        });
+        return;
+      }
+
+      const controlsText =
+        Array.isArray(visibleControls) && visibleControls.length > 0
+          ? visibleControls.map((c) => `- id: "${c.id}" => "${c.label}"`).join('\n')
+          : 'Nenhum botão mapeado detectado na tela atual.';
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Você é a Assistente Inteligente oficial do ROCOrp. Ajude o jogador a encontrar botões, entender recursos e jogar qualquer jogo do ROCOrp (incluindo "Faça Seu Filme", Editor de Filme, "MyIndustry", "Trabalhe em um Mercado Suíço", "RO2016", Jogos de Esportes, Terror e Aventura, Rocorp Studio, Avatar 3D).
+
+Estado atual detectado na tela do usuário:
+${contextSummary || 'Dashboard ROCOrp'}
+
+Controles/botões atualmente visíveis e detectados na tela (com seus IDs):
+${controlsText}
+
+Pergunta do jogador: "${question.trim()}"
+
+Se a pergunta pedir onde clicar ou qual botão usar, escolha o "highlightId" EXATO da lista de controles visíveis acima (ou string vazia se o botão estiver em outra tela — nesse caso explique como chegar lá e aponte o botão de navegação visível). Dê passos curtos e claros em português do Brasil, sem emojis.`,
+        config: {
+          systemInstruction:
+            'Responda apenas JSON válido em português do Brasil. Nunca use emojis. Seja direta, amigável e prática para jogadores de todas as idades.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              answer: { type: Type.STRING },
+              highlightId: { type: Type.STRING },
+              highlightLabel: { type: Type.STRING },
+              steps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ['answer', 'highlightId', 'highlightLabel', 'steps'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      res.json(parsed);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao consultar a Assistente ROCOrp.';
       res.status(500).json({ error: message });
     }
   });

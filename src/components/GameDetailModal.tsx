@@ -12,10 +12,21 @@ import {
   Coins,
   Server,
   Pencil,
+  Calendar,
+  TrendingUp,
+  Plus,
 } from 'lucide-react';
-import { GameDefinition, GamePassItem, ServerInstance, StudioProjectData, UserAccount } from '../types/rocorp';
+import {
+  GameDefinition,
+  GameEventInfo,
+  GamePassItem,
+  ServerInstance,
+  StudioProjectData,
+  UserAccount,
+} from '../types/rocorp';
 import { GameIconArt } from './GameIconArt';
 import { SERVERS_DIRECTORY } from '../data/games';
+import { moderateChatMessage } from '../utils/chatModeration';
 
 interface GameDetailModalProps {
   game: GameDefinition;
@@ -26,6 +37,7 @@ interface GameDetailModalProps {
   onVote: (gameId: string, type: 'like' | 'dislike') => void;
   onToggleFavorite: (gameId: string) => void;
   onAddComment: (gameId: string, text: string) => void;
+  onAddEvent?: (gameId: string, event: GameEventInfo) => void;
   onBuyPass: (pass: GamePassItem) => void;
   onEditInStudio?: (proj: StudioProjectData) => void;
   onClose: () => void;
@@ -40,11 +52,19 @@ export const GameDetailModal: React.FC<GameDetailModalProps> = ({
   onVote,
   onToggleFavorite,
   onAddComment,
+  onAddEvent,
   onBuyPass,
   onEditInStudio,
   onClose,
 }) => {
   const [commentText, setCommentText] = useState('');
+  const [commentWarning, setCommentWarning] = useState('');
+  const [eventFormOpen, setEventFormOpen] = useState(false);
+  const [evTitle, setEvTitle] = useState('');
+  const [evType, setEvType] = useState<'Evento' | 'Atualização'>('Evento');
+  const [evStart, setEvStart] = useState('2026-11-28');
+  const [evEnd, setEvEnd] = useState('2026-12-12');
+  const [evMult, setEvMult] = useState(2);
 
   const totalVotes = Math.max(1, game.likes + game.dislikes);
   const approvalPct = Math.round((game.likes / totalVotes) * 100);
@@ -52,12 +72,45 @@ export const GameDetailModal: React.FC<GameDetailModalProps> = ({
   const isDisliked = account.dislikedGames.includes(game.id);
   const isFav = account.favoriteGames.includes(game.id);
 
+  const rulesList =
+    game.rules && game.rules.length > 0
+      ? game.rules
+      : [
+          game.objectiveText,
+          'Respeite todos os jogadores e mantenha o chat alegre e seguro.',
+          'Coopere nos servidores internacionais para multiplicar seus RoCoins.',
+        ];
+
+  const eventsList = game.events ?? [];
+
   const handleSubmitComment = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = commentText.trim();
     if (!clean) return;
-    onAddComment(game.id, clean);
+    const mod = moderateChatMessage(clean);
+    onAddComment(game.id, mod.sanitized);
     setCommentText('');
+    setCommentWarning(mod.flagged && mod.botWarning ? mod.botWarning : '');
+  };
+
+  const handleCreateEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onAddEvent || !evTitle.trim()) return;
+    const estProfit = Math.round(game.activePlayers * evMult * 1.45);
+    const created: GameEventInfo = {
+      id: `ev-${Date.now()}`,
+      title: moderateChatMessage(evTitle.trim()).sanitized,
+      type: evType,
+      description: `${evType} oficial com multiplicador de ${evMult}x RoCoins para expandir o engajamento e lucro do mapa.`,
+      startDate: evStart,
+      endDate: evEnd,
+      coinMultiplier: evMult,
+      estimatedProfit: Math.max(250, estProfit),
+      active: true,
+    };
+    onAddEvent(game.id, created);
+    setEvTitle('');
+    setEventFormOpen(false);
   };
 
   return (
@@ -96,12 +149,12 @@ export const GameDetailModal: React.FC<GameDetailModalProps> = ({
                 </h2>
                 <p className="text-sm text-slate-300 leading-relaxed">{game.description}</p>
                 <div className="pt-1 text-xs text-slate-400 space-y-1">
-                  <p className="text-slate-200 font-medium">Regra do Mapa:</p>
+                  <p className="text-slate-200 font-medium">Objetivo Principal:</p>
                   <p>{game.objectiveText}</p>
                 </div>
               </div>
 
-              {/* Action Controls: Play + Edit in Studio (if Studio game) + Likes/Dislikes/Favorite */}
+              {/* Action Controls */}
               <div className="space-y-3">
                 <div className="flex flex-col sm:flex-row gap-2">
                   <button
@@ -180,13 +233,134 @@ export const GameDetailModal: React.FC<GameDetailModalProps> = ({
             </div>
           </div>
 
-          {/* Server Picker */}
+          {/* Game Rules Section */}
+          <div className="pt-4 border-t border-slate-800 space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <span>Regras do Jogo</span>
+            </div>
+            <ul className="space-y-1.5 text-xs text-slate-300 pl-1">
+              {rulesList.map((rule, idx) => (
+                <li key={idx} className="flex items-start gap-2">
+                  <span className="font-mono text-blue-400 tabular-nums">{idx + 1}.</span>
+                  <span>{rule}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          {/* Events, Updates & RoCoins Monetization */}
+          <div className="pt-4 border-t border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Calendar className="w-4 h-4 text-amber-400" />
+                <span>Eventos, Atualizações e Lucro de RoCoins</span>
+              </div>
+              {onAddEvent && (
+                <button
+                  type="button"
+                  onClick={() => setEventFormOpen((o) => !o)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Agendar Evento / Atualização</span>
+                </button>
+              )}
+            </div>
+
+            {eventFormOpen && onAddEvent && (
+              <form
+                onSubmit={handleCreateEvent}
+                className="p-4 rounded-xl bg-[#07090F] border border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3"
+              >
+                <input
+                  type="text"
+                  value={evTitle}
+                  onChange={(e) => setEvTitle(e.target.value)}
+                  placeholder="Nome do evento ou atualização..."
+                  required
+                  className="sm:col-span-2 px-3 py-2 bg-[#0F1420] border border-slate-800 rounded-lg text-xs text-white outline-none"
+                />
+                <select
+                  value={evType}
+                  onChange={(e) => setEvType(e.target.value as 'Evento' | 'Atualização')}
+                  className="px-3 py-2 bg-[#0F1420] border border-slate-800 rounded-lg text-xs text-white outline-none"
+                >
+                  <option value="Evento">Evento</option>
+                  <option value="Atualização">Atualização</option>
+                </select>
+                <select
+                  value={evMult}
+                  onChange={(e) => setEvMult(Number(e.target.value))}
+                  className="px-3 py-2 bg-[#0F1420] border border-slate-800 rounded-lg text-xs text-white outline-none"
+                >
+                  <option value={1.5}>Bônus 1.5x RoCoins</option>
+                  <option value={2}>Bônus 2x RoCoins</option>
+                  <option value={3}>Mega Evento 3x RoCoins</option>
+                </select>
+                <input
+                  type="date"
+                  value={evStart}
+                  onChange={(e) => setEvStart(e.target.value)}
+                  className="px-3 py-2 bg-[#0F1420] border border-slate-800 rounded-lg text-xs text-white outline-none"
+                />
+                <input
+                  type="date"
+                  value={evEnd}
+                  onChange={(e) => setEvEnd(e.target.value)}
+                  className="px-3 py-2 bg-[#0F1420] border border-slate-800 rounded-lg text-xs text-white outline-none"
+                />
+                <button
+                  type="submit"
+                  className="sm:col-span-2 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg"
+                >
+                  Publicar Evento e Ativar Monetização
+                </button>
+              </form>
+            )}
+
+            {eventsList.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                Nenhum evento programado no momento. Agende um evento para multiplicar ganhos de RoCoins.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {eventsList.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="p-3.5 rounded-xl bg-[#07090F] border border-amber-500/30 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-amber-300">
+                        {ev.type} · {ev.title}
+                      </span>
+                      <span className="font-mono text-emerald-400 tabular-nums">
+                        {ev.coinMultiplier}x RoCoins
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-300">{ev.description}</p>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1 tabular-nums">
+                      <span>
+                        {ev.startDate} até {ev.endDate}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-amber-400">
+                        <TrendingUp className="w-3.5 h-3.5" />
+                        Lucro +{ev.estimatedProfit.toLocaleString('pt-BR')} RoCoins
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* International Country Servers Picker */}
           <div className="pt-4 border-t border-slate-800 space-y-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <Server className="w-4 h-4 text-blue-400" />
-              <span>Servidores Disponíveis</span>
+              <span>Servidores Internacionais e Idiomas</span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {SERVERS_DIRECTORY.map((srv) => (
                 <button
                   key={srv.id}
@@ -199,15 +373,15 @@ export const GameDetailModal: React.FC<GameDetailModalProps> = ({
                   }`}
                 >
                   <p className="text-xs font-semibold truncate">{srv.name}</p>
-                  <p className="text-xs text-slate-400 tabular-nums mt-1">
-                    {srv.region} · {srv.players}/{srv.maxPlayers} · {srv.pingMs} ms
+                  <p className="text-[11px] text-slate-400 tabular-nums mt-0.5 truncate">
+                    {srv.country} ({srv.languageName}) · {srv.players}/{srv.maxPlayers} · {srv.pingMs} ms
                   </p>
                 </button>
               ))}
             </div>
           </div>
 
-          {/* Game Passes (if any for this game) */}
+          {/* Game Passes */}
           {game.passes.length > 0 && (
             <div className="pt-4 border-t border-slate-800 space-y-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -273,6 +447,12 @@ export const GameDetailModal: React.FC<GameDetailModalProps> = ({
                 <span>Publicar</span>
               </button>
             </form>
+
+            {commentWarning && (
+              <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                {commentWarning}
+              </p>
+            )}
 
             {game.comments.length === 0 ? (
               <p className="text-xs text-slate-400 py-2">
